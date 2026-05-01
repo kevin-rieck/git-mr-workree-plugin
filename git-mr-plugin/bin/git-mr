@@ -3,7 +3,7 @@ set -euo pipefail
 
 PROGRAM_NAME="${0##*/}"
 DISPLAY_NAME="git mr"
-VERSION="2.0.0"
+VERSION="0.1.0-alpha.1"
 
 log()  { printf '%s\n' "$*" >&2; }
 warn() { log "Warning: $*"; }
