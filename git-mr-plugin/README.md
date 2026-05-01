@@ -42,6 +42,26 @@ That installs:
 - Zsh completion
 - Fish completion
 
+## Feature Aliases
+
+```bash
+git config --global alias.new '!git mr feature'
+git config --global alias.done '!git mr feature remove'
+git config --global alias.here '!git mr feature open'
+git config --global alias.sync '!git mr feature refresh'
+```
+
+Example usage:
+
+```bash
+git new my-feature
+git here my-feature
+git sync my-feature
+git done my-feature
+```
+
+These aliases keep the feature workflow lightweight without adding another Git plugin executable.
+
 ## Notes
 
 - Review worktrees live under `../.worktrees/<repo>/review`
