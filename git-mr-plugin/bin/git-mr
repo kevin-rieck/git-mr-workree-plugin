@@ -1,0 +1,574 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROGRAM_NAME="${0##*/}"
+DISPLAY_NAME="git mr"
+VERSION="2.0.0"
+
+log()  { printf '%s\n' "$*" >&2; }
+warn() { log "Warning: $*"; }
+die()  { log "Error: $*"; exit 1; }
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  git mr <id>
+  git mr open <id>
+  git mr refresh <id>
+  git mr remove <id>
+  git mr list
+
+  git mr feature <branch> [--base <base-branch>]
+  git mr feature open <branch>
+  git mr feature refresh <branch>
+  git mr feature remove <branch>
+  git mr feature list
+
+Review worktrees:
+  - Fetch a GitLab MR or GitHub PR into a dedicated review branch.
+  - Create a linked worktree in a predictable location.
+
+Feature worktrees:
+  - Create a separate worktree for local feature development.
+  - Reuse an existing local branch, track an existing remote branch,
+    or create a new branch from a chosen base branch.
+
+Environment:
+  GMR_REMOTE         Remote name to use (default: origin)
+  GMR_PROVIDER       Force review provider: gitlab|github
+  GMR_BASE_DIR       Base dir for all worktrees (default: ../.worktrees/<repo>)
+  GMR_EDITOR         Editor command for the "open" subcommand
+  GMR_SHELL          Shell used when no editor is available (default: $SHELL)
+  GMR_FEATURE_BASE   Default base branch for new feature branches
+
+Examples:
+  git mr 123
+  git mr open 123
+  git mr refresh 123
+  git mr remove 123
+
+  git mr feature my-feature
+  git mr feature my-feature --base main
+  git mr feature open my-feature
+  git mr feature remove my-feature
+USAGE
+}
+
+completion_usage() {
+  cat <<'USAGE'
+Usage:
+  git mr completion bash
+  git mr completion zsh
+  git mr completion fish
+USAGE
+}
+
+require_git_repo() {
+  git rev-parse --show-toplevel >/dev/null 2>&1 || die "not inside a Git repository"
+}
+
+repo_root() {
+  git rev-parse --show-toplevel
+}
+
+repo_name() {
+  basename "$(repo_root)"
+}
+
+remote_name() {
+  printf '%s\n' "${GMR_REMOTE:-origin}"
+}
+
+remote_url() {
+  git remote get-url "$(remote_name)" 2>/dev/null || true
+}
+
+ensure_remote_exists() {
+  git remote get-url "$(remote_name)" >/dev/null 2>&1 || die "remote '$(remote_name)' not found"
+}
+
+base_dir() {
+  if [[ -n "${GMR_BASE_DIR:-}" ]]; then
+    printf '%s\n' "$GMR_BASE_DIR"
+  else
+    local root parent repo
+    root="$(repo_root)"
+    parent="$(dirname "$root")"
+    repo="$(basename "$root")"
+    printf '%s\n' "$parent/.worktrees/$repo"
+  fi
+}
+
+review_base_dir() {
+  printf '%s\n' "$(base_dir)/review"
+}
+
+feature_base_dir() {
+  printf '%s\n' "$(base_dir)/feature"
+}
+
+safe_name() {
+  printf '%s' "$1" | sed -E 's#[^A-Za-z0-9._-]+#-#g; s#-+#-#g; s#(^-|-$)##g'
+}
+
+worktree_porcelain() {
+  git worktree list --porcelain
+}
+
+branch_has_worktree() {
+  local branch="$1"
+  worktree_porcelain | awk -v target="refs/heads/$branch" '
+    BEGIN { path=""; found=0 }
+    /^worktree / { path = substr($0, 10) }
+    /^branch / && $2 == target { print path; found=1; exit }
+    END { if (!found) exit 1 }
+  '
+}
+
+path_is_registered_worktree() {
+  local path="$1"
+  worktree_porcelain | awk -v target="$path" '
+    /^worktree / && substr($0, 10) == target { found=1 }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+local_branch_exists() {
+  local branch="$1"
+  git show-ref --verify --quiet "refs/heads/$branch"
+}
+
+remote_branch_exists() {
+  local branch="$1"
+  git ls-remote --exit-code --heads "$(remote_name)" "$branch" >/dev/null 2>&1
+}
+
+current_branch() {
+  git symbolic-ref --quiet --short HEAD 2>/dev/null || true
+}
+
+default_base_branch() {
+  if [[ -n "${GMR_FEATURE_BASE:-}" ]]; then
+    printf '%s\n' "$GMR_FEATURE_BASE"
+    return
+  fi
+
+  local symbolic ref branch
+  symbolic="$(git symbolic-ref --quiet --short "refs/remotes/$(remote_name)/HEAD" 2>/dev/null || true)"
+  if [[ -n "$symbolic" ]]; then
+    ref="${symbolic#$(remote_name)/}"
+    printf '%s\n' "$ref"
+    return
+  fi
+
+  branch="$(current_branch)"
+  if [[ -n "$branch" ]]; then
+    printf '%s\n' "$branch"
+    return
+  fi
+
+  printf '%s\n' main
+}
+
+feature_path() {
+  local branch="$1"
+  printf '%s\n' "$(feature_base_dir)/$(safe_name "$branch")"
+}
+
+review_path() {
+  local id="$1"
+  printf '%s\n' "$(review_base_dir)/mr-$(safe_name "$id")"
+}
+
+ensure_dir() {
+  mkdir -p "$1"
+}
+
+open_path() {
+  local path="$1"
+
+  if [[ -n "${GMR_EDITOR:-}" ]]; then
+    ( cd "$path" && command ${GMR_EDITOR} . )
+    return
+  fi
+
+  if command -v code >/dev/null 2>&1; then
+    code "$path"
+    return
+  fi
+
+  if command -v open >/dev/null 2>&1; then
+    open "$path"
+    return
+  fi
+
+  local shell_cmd="${GMR_SHELL:-${SHELL:-/bin/bash}}"
+  cd "$path"
+  exec "$shell_cmd"
+}
+
+detect_provider() {
+  if [[ -n "${GMR_PROVIDER:-}" ]]; then
+    case "$GMR_PROVIDER" in
+      gitlab|github) printf '%s\n' "$GMR_PROVIDER"; return ;;
+      *) die "unsupported GMR_PROVIDER '$GMR_PROVIDER' (expected gitlab or github)" ;;
+    esac
+  fi
+
+  local url
+  url="$(remote_url)"
+
+  case "$url" in
+    *gitlab*) printf '%s\n' gitlab ;;
+    *github.com*|git@github.com:*) printf '%s\n' github ;;
+    *) die "could not detect provider from remote URL '$url'; set GMR_PROVIDER=gitlab or github" ;;
+  esac
+}
+
+review_branch_name() {
+  local provider="$1" id="$2"
+  case "$provider" in
+    gitlab) printf 'mr/%s\n' "$id" ;;
+    github) printf 'pr/%s\n' "$id" ;;
+    *) die "unsupported provider '$provider'" ;;
+  esac
+}
+
+fetch_review_ref() {
+  local provider="$1" id="$2" branch="$3"
+  case "$provider" in
+    gitlab)
+      git fetch --prune "$(remote_name)" \
+        "refs/merge-requests/$id/head:refs/heads/$branch"
+      ;;
+    github)
+      git fetch --prune "$(remote_name)" \
+        "pull/$id/head:refs/heads/$branch"
+      ;;
+  esac
+}
+
+review_checkout() {
+  local id="$1"
+  ensure_remote_exists
+
+  local provider branch path existing_path
+  provider="$(detect_provider)"
+  branch="$(review_branch_name "$provider" "$id")"
+  path="$(review_path "$id")"
+
+  ensure_dir "$(review_base_dir)"
+  fetch_review_ref "$provider" "$id" "$branch"
+
+  if existing_path="$(branch_has_worktree "$branch" 2>/dev/null)"; then
+    printf '%s\n' "$existing_path"
+    return
+  fi
+
+  if [[ -d "$path" ]] && ! path_is_registered_worktree "$path"; then
+    die "path exists but is not a registered worktree: $path"
+  fi
+
+  if [[ -d "$path" ]]; then
+    printf '%s\n' "$path"
+    return
+  fi
+
+  git worktree add "$path" "$branch" >/dev/null
+  printf '%s\n' "$path"
+}
+
+review_refresh() {
+  local id="$1"
+  ensure_remote_exists
+
+  local provider branch path existing_path
+  provider="$(detect_provider)"
+  branch="$(review_branch_name "$provider" "$id")"
+  path="$(review_path "$id")"
+
+  fetch_review_ref "$provider" "$id" "$branch"
+
+  if existing_path="$(branch_has_worktree "$branch" 2>/dev/null)"; then
+    git -C "$existing_path" reset --hard "$branch" >/dev/null
+    printf '%s\n' "$existing_path"
+    return
+  fi
+
+  if [[ -d "$path" ]]; then
+    if ! path_is_registered_worktree "$path"; then
+      die "path exists but is not a registered worktree: $path"
+    fi
+    git -C "$path" reset --hard "$branch" >/dev/null
+    printf '%s\n' "$path"
+    return
+  fi
+
+  git worktree add "$path" "$branch" >/dev/null
+  printf '%s\n' "$path"
+}
+
+review_remove() {
+  local id="$1"
+  local provider branch path existing_path
+  provider="$(detect_provider)"
+  branch="$(review_branch_name "$provider" "$id")"
+  path="$(review_path "$id")"
+
+  if existing_path="$(branch_has_worktree "$branch" 2>/dev/null)"; then
+    git worktree remove --force "$existing_path" >/dev/null
+  elif [[ -d "$path" ]] && path_is_registered_worktree "$path"; then
+    git worktree remove --force "$path" >/dev/null
+  fi
+
+  if local_branch_exists "$branch"; then
+    git branch -D "$branch" >/dev/null
+  fi
+
+  git worktree prune >/dev/null
+}
+
+review_list() {
+  git worktree list
+}
+
+feature_branch_setup() {
+  local branch="$1" base_branch="$2" path="$3"
+
+  if local_branch_exists "$branch"; then
+    git worktree add "$path" "$branch" >/dev/null
+    return
+  fi
+
+  if remote_branch_exists "$branch"; then
+    git fetch --prune "$(remote_name)" "$branch" >/dev/null
+    git worktree add --track -b "$branch" "$path" "$(remote_name)/$branch" >/dev/null
+    return
+  fi
+
+  if local_branch_exists "$base_branch"; then
+    git worktree add -b "$branch" "$path" "$base_branch" >/dev/null
+    return
+  fi
+
+  if remote_branch_exists "$base_branch"; then
+    git fetch --prune "$(remote_name)" "$base_branch" >/dev/null
+    git worktree add -b "$branch" "$path" "$(remote_name)/$base_branch" >/dev/null
+    return
+  fi
+
+  die "base branch '$base_branch' not found locally or on remote '$(remote_name)'"
+}
+
+feature_checkout() {
+  local branch="$1" base_branch="$2"
+  local path existing_path
+  path="$(feature_path "$branch")"
+
+  ensure_dir "$(feature_base_dir)"
+
+  if existing_path="$(branch_has_worktree "$branch" 2>/dev/null)"; then
+    printf '%s\n' "$existing_path"
+    return
+  fi
+
+  if [[ -d "$path" ]] && ! path_is_registered_worktree "$path"; then
+    die "path exists but is not a registered worktree: $path"
+  fi
+
+  if [[ -d "$path" ]]; then
+    printf '%s\n' "$path"
+    return
+  fi
+
+  feature_branch_setup "$branch" "$base_branch" "$path"
+  printf '%s\n' "$path"
+}
+
+feature_refresh() {
+  local branch="$1"
+  local path existing_path upstream
+
+  if existing_path="$(branch_has_worktree "$branch" 2>/dev/null)"; then
+    path="$existing_path"
+  else
+    path="$(feature_path "$branch")"
+  fi
+
+  if ! local_branch_exists "$branch"; then
+    die "feature branch '$branch' does not exist locally"
+  fi
+
+  if [[ ! -d "$path" ]] || ! path_is_registered_worktree "$path"; then
+    die "no registered worktree found for feature branch '$branch'"
+  fi
+
+  git -C "$path" fetch --prune "$(remote_name)" >/dev/null 2>&1 || true
+
+  upstream="$(git rev-parse --abbrev-ref "$branch@{upstream}" 2>/dev/null || true)"
+  if [[ -n "$upstream" ]]; then
+    git -C "$path" merge --ff-only "$upstream" >/dev/null || \
+      warn "could not fast-forward '$branch' from '$upstream'; branch has local commits or diverged"
+  fi
+
+  printf '%s\n' "$path"
+}
+
+feature_remove() {
+  local branch="$1"
+  local path existing_path current
+
+  if existing_path="$(branch_has_worktree "$branch" 2>/dev/null)"; then
+    path="$existing_path"
+  else
+    path="$(feature_path "$branch")"
+  fi
+
+  current="$(current_branch)"
+  if [[ "$current" == "$branch" ]]; then
+    die "cannot delete the currently checked out branch '$branch' from this worktree"
+  fi
+
+  if [[ -d "$path" ]] && path_is_registered_worktree "$path"; then
+    git worktree remove --force "$path" >/dev/null
+  fi
+
+  if local_branch_exists "$branch"; then
+    git branch -D "$branch" >/dev/null
+  fi
+
+  git worktree prune >/dev/null
+}
+
+feature_list() {
+  git worktree list
+}
+
+print_completion() {
+  local shell="$1"
+  local here
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+  case "$shell" in
+    bash)
+      cat "$here/completions/git-mr.bash"
+      ;;
+    zsh)
+      cat "$here/completions/_git-mr"
+      ;;
+    fish)
+      cat "$here/completions/git-mr.fish"
+      ;;
+    *)
+      completion_usage
+      exit 1
+      ;;
+  esac
+}
+
+parse_feature_args() {
+  FEATURE_BASE="$(default_base_branch)"
+  FEATURE_BRANCH=""
+  FEATURE_ACTION="checkout"
+
+  [[ $# -ge 1 ]] || die "missing feature subcommand or branch"
+
+  case "$1" in
+    open|remove|refresh|list)
+      FEATURE_ACTION="$1"
+      shift
+      ;;
+    *)
+      FEATURE_ACTION="checkout"
+      ;;
+  esac
+
+  if [[ "$FEATURE_ACTION" == "list" ]]; then
+    [[ $# -eq 0 ]] || die "'git mr feature list' does not accept extra arguments"
+    return
+  fi
+
+  [[ $# -ge 1 ]] || die "missing feature branch"
+  FEATURE_BRANCH="$1"
+  shift
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --base)
+        [[ $# -ge 2 ]] || die "--base requires a value"
+        FEATURE_BASE="$2"
+        shift 2
+        ;;
+      *)
+        die "unknown argument: $1"
+        ;;
+    esac
+  done
+}
+
+main() {
+  [[ $# -ge 1 ]] || { usage; exit 1; }
+
+  case "$1" in
+    -h|--help)
+      usage
+      return
+      ;;
+    --version)
+      printf '%s %s\n' "$DISPLAY_NAME" "$VERSION"
+      return
+      ;;
+    completion)
+      [[ $# -eq 2 ]] || { completion_usage; exit 1; }
+      print_completion "$2"
+      return
+      ;;
+  esac
+
+  require_git_repo
+
+  case "$1" in
+    list)
+      review_list
+      ;;
+    open)
+      [[ $# -eq 2 ]] || die "usage: git mr open <id>"
+      open_path "$(review_checkout "$2")"
+      ;;
+    refresh)
+      [[ $# -eq 2 ]] || die "usage: git mr refresh <id>"
+      review_refresh "$2"
+      ;;
+    remove|rm)
+      [[ $# -eq 2 ]] || die "usage: git mr remove <id>"
+      review_remove "$2"
+      ;;
+    feature)
+      shift
+      parse_feature_args "$@"
+      case "$FEATURE_ACTION" in
+        checkout)
+          feature_checkout "$FEATURE_BRANCH" "$FEATURE_BASE"
+          ;;
+        open)
+          open_path "$(feature_checkout "$FEATURE_BRANCH" "$FEATURE_BASE")"
+          ;;
+        refresh)
+          feature_refresh "$FEATURE_BRANCH"
+          ;;
+        remove)
+          feature_remove "$FEATURE_BRANCH"
+          ;;
+        list)
+          feature_list
+          ;;
+      esac
+      ;;
+    *)
+      [[ $# -eq 1 ]] || die "usage: git mr <id>"
+      review_checkout "$1"
+      ;;
+  esac
+}
+
+main "$@"

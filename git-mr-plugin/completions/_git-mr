@@ -1,0 +1,70 @@
+#compdef git-mr git
+
+_git_mr_branch_names() {
+  local -a branches
+  branches=( ${(f)$(git for-each-ref --format='%(refname:short)' refs/heads 2>/dev/null)} )
+  _describe -t branches 'branches' branches
+}
+
+_git_mr_dispatch() {
+  local context state line
+  typeset -A opt_args
+
+  if [[ $service == git && ${words[2]-} != mr ]]; then
+    return 1
+  fi
+
+  if [[ $service == git ]]; then
+    shift words
+    (( CURRENT-- ))
+  fi
+
+  _arguments -C \
+    '1:subcommand or review id:->root' \
+    '2:arg:->arg' \
+    '*::rest:->rest'
+
+  case $state in
+    root)
+      _values 'git mr subcommand' \
+        'open[open an MR/PR worktree]' \
+        'refresh[refresh an MR/PR worktree]' \
+        'remove[remove an MR/PR worktree]' \
+        'rm[remove an MR/PR worktree]' \
+        'list[list worktrees]' \
+        'feature[manage feature worktrees]' \
+        'completion[print shell completion]' \
+        '--help[show help]' \
+        '--version[show version]'
+      ;;
+    arg|rest)
+      case ${words[1]} in
+        completion)
+          _values 'shell' bash zsh fish
+          ;;
+        feature)
+          if (( CURRENT == 2 )); then
+            _values 'feature action or branch' \
+              'open[open a feature worktree]' \
+              'refresh[refresh a feature worktree]' \
+              'remove[remove a feature worktree]' \
+              'list[list feature worktrees]'
+            _git_mr_branch_names
+          elif [[ ${words[2]-} == open || ${words[2]-} == refresh || ${words[2]-} == remove ]]; then
+            if (( CURRENT == 3 )); then
+              _git_mr_branch_names
+            else
+              _arguments '--base[base branch for new feature branch]:branch:_git_mr_branch_names'
+            fi
+          elif [[ ${words[CURRENT-1]-} == --base ]]; then
+            _git_mr_branch_names
+          else
+            _arguments '--base[base branch for new feature branch]:branch:_git_mr_branch_names'
+          fi
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_git_mr_dispatch "$@"
